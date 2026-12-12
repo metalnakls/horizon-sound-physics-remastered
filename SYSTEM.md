@@ -11,3 +11,7 @@ Run `cargo test --lib --locked` with the pinned SDK at `.horizon/sdk/api`.
 For a client check, compare a stationary creature across a clear path,
 glass, stone and wool at the same distance. Check music and local player
 sounds independently. The upstream reverb model has no backend effect.
+
+## In-game settings
+
+The attenuation slider scales the computed material loss for both sound paths. At zero the direct ray is skipped. Compare the same source behind a wall after restart.
