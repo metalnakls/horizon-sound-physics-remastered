@@ -1,8 +1,7 @@
 //! sound-physics-remastered runtime for Horizon (slice 1): the pure sound
 //! physics, per-block materials, direct-path occlusion raymarching and
 //! raytraced reverb estimation. Ported behaviorally from Sound Physics
-//! Remastered (GPL-3.0-only). The client audio-path glue lands with the
-//! Horizon sound surface; world access rides issue #10152's snapshots.
+//! Remastered (GPL-3.0-only). The game adapter in lib.rs supplies the live client level.
 
 pub mod materials {
     //! Per-block sound behavior. SPR derives occlusion, absorption and sound
@@ -48,6 +47,16 @@ pub mod materials {
         reflectivity: 0.5,
     };
 
+    /// Transparent full materials have specific coefficients. Unmapped
+    /// plants, torches and other non-solid states must not behave like stone.
+    pub fn absorption(block: &str, solid: bool) -> f32 {
+        if solid || block == "minecraft:water" || block.ends_with("glass") || block.ends_with("glass_pane") {
+            material_for(block).absorption
+        } else {
+            0.0
+        }
+    }
+
     /// Map a block name to its material, the lookup SPR does from the block's
     /// sound type. Names are the `minecraft:` ids the client reports.
     pub fn material_for(block: &str) -> Material {
@@ -65,6 +74,9 @@ pub mod materials {
             "minecraft:glass" | "minecraft:glass_pane" => GLASS,
             "minecraft:dirt" | "minecraft:grass_block" | "minecraft:sand" => DIRT,
             "minecraft:water" => WATER,
+            id if id.ends_with("_wool") => WOOL,
+            id if id.ends_with("_planks") || id.ends_with("_log") || id.ends_with("_wood") => WOOD,
+            id if id.ends_with("_stained_glass") || id.ends_with("_stained_glass_pane") => GLASS,
             // Unknown solid blocks default to stone-like, matching SPR's fallback.
             _ => STONE,
         }
@@ -74,8 +86,6 @@ pub mod occlusion {
     //! Direct-path sound occlusion: raymarch from listener to source the way SPR
     //! does, sampling every half block and accumulating the absorption of the
     //! blocks the path passes through.
-
-    use super::materials::AIR;
 
     /// A voxel world the physics math can query. Values are the block's
     /// absorption; the horizon side supplies this from the live world.
@@ -104,23 +114,35 @@ pub mod occlusion {
         let dy = to.1 - from.1;
         let dz = to.2 - from.2;
         let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-        if dist == 0.0 {
+        // Long-range thunder and malformed positions must never cause an
+        // unbounded walk through the world on the client thread.
+        if !dist.is_finite() || dist == 0.0 || dist > 128.0 {
             return 0.0;
         }
         // One sample per half block, not counting the endpoints' own voxels.
         let steps = (dist / 0.5).ceil() as i32;
         let mut occlusion = 0.0f32;
-        let mut last: Option<(i32, i32, i32)> = None;
+        let cell = |p: (f64, f64, f64)| {
+            (p.0.floor() as i32, p.1.floor() as i32, p.2.floor() as i32)
+        };
+        let source = cell(to);
+        let mut last = cell(from);
         for s in 1..steps {
             let t = s as f64 / steps as f64;
             let p = (from.0 + dx * t, from.1 + dy * t, from.2 + dz * t);
-            let voxel = (p.0.floor() as i32, p.1.floor() as i32, p.2.floor() as i32);
-            if Some(voxel) != last {
+            let voxel = cell(p);
+            if voxel == source {
+                break;
+            }
+            if voxel != last {
                 let a = world.block_at(voxel.0, voxel.1, voxel.2);
                 if a > 0.0 {
                     occlusion += a;
                 }
-                last = Some(voxel);
+                if occlusion >= 1.0 {
+                    return 1.0;
+                }
+                last = voxel;
             }
         }
         occlusion.min(1.0)
@@ -147,6 +169,29 @@ pub mod occlusion {
                 m.insert((*x, *y, *z), *a);
             }
             TableWorld(m)
+        }
+
+        #[test]
+        fn source_and_listener_cells_do_not_absorb_their_own_sound() {
+            let w = world(&[(-2, 64, 0, 1.0), (3, 64, 0, 1.0)]);
+            assert_eq!(direct_occlusion(&w, (-1.9, 64.0, 0.5), (3.9, 64.0, 0.5)), 0.0);
+        }
+
+        #[test]
+        fn non_solids_and_transparent_materials_have_distinct_absorption() {
+            use super::super::materials::absorption;
+            assert_eq!(absorption("minecraft:torch", false), 0.0);
+            assert_eq!(absorption("minecraft:red_stained_glass", false), 0.1);
+            assert_eq!(absorption("minecraft:blue_wool", true), 1.0);
+            assert_eq!(absorption("minecraft:birch_planks", true), 0.5);
+        }
+
+        #[test]
+        fn skips_unbounded_paths() {
+            let w = world(&[(1, 0, 0, 1.0)]);
+            for x in [129.0, f64::INFINITY, f64::NAN] {
+                assert_eq!(direct_occlusion(&w, (0.0, 0.0, 0.0), (x, 0.0, 0.0)), 0.0);
+            }
         }
 
         #[test]
@@ -294,7 +339,7 @@ pub mod reverb {
     /// The first solid block a ray hits within `max` blocks, with hit position and
     /// the surface material.
     pub fn cast_ray(
-        world: &dyn VoxelWorld,
+        _world: &dyn VoxelWorld,
         blocks: &dyn Fn(i32, i32, i32) -> Material,
         origin: (f64, f64, f64),
         dir: Vec3,
@@ -350,7 +395,6 @@ pub mod reverb {
     ) -> (f64, u32) {
         let mut rng = Lcg(0x5EED_C0FFEE);
         let mut total_distance = 0.0f64;
-        let mut total_bounces = 0u32;
         let mut rays_that_hit = 0u32;
         for _ in 0..settings.ray_count {
             let mut dir = rng.next_dir();
@@ -376,7 +420,6 @@ pub mod reverb {
                 }
             }
             total_distance += dist;
-            total_bounces += bounces;
             if bounces > 0 {
                 rays_that_hit += 1;
             }
